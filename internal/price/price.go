@@ -3,9 +3,24 @@
 // frontend API).
 //
 // This is the single source of truth for the INDEX price of an asset — the
-// external reference used for mark price, funding, and liquidations. It is NOT
-// the order-book last-trade price, which is owned by the matching engine.
+// external pricing reference for consumers such as market-maker bots. It is
+// not the matching engine's order-book last-trade price or mark price.
 package price
+
+import "time"
+
+const (
+	CryptoMaxAge        = 4 * time.Second
+	cryptoMaxFutureSkew = time.Second
+)
+
+// CryptoEventPlausible rejects stale, malformed, or implausibly future-dated
+// venue events before they enter the monotonically ordered stream.
+func CryptoEventPlausible(timestampMs int64, now time.Time) bool {
+	return timestampMs > 0 &&
+		timestampMs > now.Add(-CryptoMaxAge).UnixMilli() &&
+		timestampMs <= now.Add(cryptoMaxFutureSkew).UnixMilli()
+}
 
 // IndexPrice is the JSON payload stored at "<prefix>:<ASSET>" and published on
 // channel "<prefix>.<ASSET>".
@@ -15,6 +30,9 @@ type IndexPrice struct {
 
 	// Source is the upstream feed, e.g. "binance:BTCUSDT".
 	Source string `json:"source"`
+
+	// QuoteAsset records the actual upstream quote currency for crypto indexes.
+	QuoteAsset string `json:"quote_asset,omitempty"`
 
 	// Last is the latest traded price from the source.
 	Last float64 `json:"last"`
@@ -26,10 +44,11 @@ type IndexPrice struct {
 	High24h float64 `json:"high_24h"`
 	Low24h  float64 `json:"low_24h"`
 
-	// QuoteVolume is the source's 24h quote-asset volume (~USD).
+	// QuoteVolume is the source's 24h quote-asset volume.
 	QuoteVolume float64 `json:"quote_volume"`
 
-	// TimestampMs is the fetcher's receive time in Unix milliseconds. Consumers
+	// TimestampMs is the venue's event time for crypto, or the fetch time for
+	// polling sources, in Unix milliseconds. Consumers
 	// MUST treat the price as stale (and refuse to liquidate on it) if this is
 	// older than their freshness threshold.
 	TimestampMs int64 `json:"timestamp_ms"`

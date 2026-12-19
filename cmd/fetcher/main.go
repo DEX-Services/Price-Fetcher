@@ -2,18 +2,16 @@
 // Redis, giving every other service (backend, matching engine, bots,
 // frontend API) a single shared source of truth for the INDEX price.
 //
-// Three upstream feeds, one Redis contract:
-//   - Crypto (BTC, ETH, …) streams from Coinbase Exchange's ticker WebSocket
-//     (switched from Binance 2026-09-25 — Binance blocks this host's
-//     outbound IPs at the WebSocket handshake; see internal/coinbase).
+// One Redis contract for independent feeds:
+//   - Crypto (BTC, ETH, …) uses Binance Spot USDT tickers, with Coinbase
+//     Exchange USDT tickers as per-asset backup.
 //   - Non-crypto instruments (FX majors, GOLD/SILVER, CrudeOIL, US stocks)
 //     are polled from the Live-Rates.com REST API. Currently DISABLED
 //     (empty DefaultInstruments) — crypto-only launch, see config.go.
 //   - BI2X polls its own dedicated single-symbol feed (internal/bitdxfeed).
 //
-// This price is used for mark price, funding, and liquidation reference. It is
-// deliberately separate from the order-book last-trade price, which is owned by
-// the matching engine.
+// The bots quote around this external index. It does not directly set
+// the matching engine's own order-book last price or mark price.
 //
 // Usage:
 //
@@ -36,13 +34,16 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/dex/price-fetcher/internal/binance"
 	"github.com/dex/price-fetcher/internal/bitdxfeed"
 	"github.com/dex/price-fetcher/internal/coinbase"
 	"github.com/dex/price-fetcher/internal/config"
+	"github.com/dex/price-fetcher/internal/failover"
 	"github.com/dex/price-fetcher/internal/liverates"
 	"github.com/dex/price-fetcher/internal/price"
 	"github.com/dex/price-fetcher/internal/store"
@@ -58,6 +59,11 @@ func main() {
 	slog.SetDefault(log)
 
 	cfg := config.Load()
+	if !strings.EqualFold(cfg.Quote, failover.Quote) {
+		log.Error("crypto index supports USDT pairs only", "configured_quote", cfg.Quote)
+		os.Exit(1)
+	}
+	cfg.Assets = externalAssets(cfg)
 	log.Info("price-fetcher starting",
 		"crypto_assets", cfg.Assets,
 		"instruments", cfg.Instruments,
@@ -129,7 +135,7 @@ func main() {
 			log.Warn("failed to publish price", "asset", p.Asset, "err", err)
 			return
 		}
-		health.mark(p.Asset, p.Last)
+		health.mark(p)
 	}
 
 	// Non-crypto instruments poll Live-Rates.com in their own goroutine; the
@@ -152,14 +158,34 @@ func main() {
 		go bdClient.Run(ctx, onPrice)
 	}
 
-	// Run blocks until ctx is cancelled, reconnecting internally on failure.
-	// Coinbase Exchange, not Binance (2026-09-25): Binance's WebSocket
-	// gateway blocks this service's hosting provider's outbound IPs at the
-	// handshake — see internal/coinbase's doc comment.
-	client := coinbase.New(cfg.Assets, cfg.Quote, log)
-	client.Run(ctx, onPrice)
+	// Both venues stay connected. Only the fresh selected USDT feed may
+	// publish for each crypto asset. BI2X and Live-Rates use their own paths.
+	if len(cfg.Assets) == 0 {
+		<-ctx.Done()
+	} else {
+		failover.Run(ctx, cfg.Assets,
+			binance.New(cfg.Assets, failover.Quote, log),
+			coinbase.New(cfg.Assets, failover.Quote, log), log, onPrice)
+	}
 
 	log.Info("price-fetcher shutting down")
+}
+
+// Protect the independent BI2X and non-crypto keys even if an operator
+// accidentally adds one to the list of external crypto assets.
+func externalAssets(cfg config.Config) []string {
+	seen := map[string]bool{"BI2X": true, strings.ToUpper(cfg.BitDxFeedAsset): true}
+	for _, inst := range cfg.Instruments {
+		seen[strings.ToUpper(inst)] = true
+	}
+	assets := make([]string, 0, len(cfg.Assets))
+	for _, asset := range cfg.Assets {
+		if !seen[asset] {
+			assets = append(assets, asset)
+			seen[asset] = true
+		}
+	}
+	return assets
 }
 
 // healthTracker records the last publish time and price per asset.
@@ -172,16 +198,24 @@ type assetStatus struct {
 	Last      float64 `json:"last"`
 	UpdatedAt string  `json:"updated_at"`
 	AgeMs     int64   `json:"age_ms"`
+	Source    string  `json:"source,omitempty"`
+	Quote     string  `json:"quote_asset,omitempty"`
 }
 
 func newHealthTracker() *healthTracker {
 	return &healthTracker{updated: make(map[string]assetStatus)}
 }
 
-func (h *healthTracker) mark(asset string, last float64) {
+func (h *healthTracker) mark(p price.IndexPrice) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.updated[asset] = assetStatus{Last: last, UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	updatedAt := time.Now().UTC()
+	if p.QuoteAsset == failover.Quote {
+		updatedAt = time.UnixMilli(p.TimestampMs).UTC()
+	}
+	h.updated[p.Asset] = assetStatus{
+		Last: p.Last, UpdatedAt: updatedAt.Format(time.RFC3339Nano), Source: p.Source, Quote: p.QuoteAsset,
+	}
 }
 
 // snapshot returns a copy of current statuses with freshly computed ages.

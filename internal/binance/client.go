@@ -1,10 +1,8 @@
 // Package binance streams live ticker data from Binance over a single combined
 // WebSocket connection and emits normalized price.IndexPrice values.
 //
-// We use the WebSocket !ticker combined stream rather than REST polling: it
-// pushes updates as they happen (sub-second), costs no REST rate-limit budget,
-// and avoids the many-services-many-connections divergence that a poll-per-
-// consumer design creates.
+// Aggregate trades supply the actual trade timestamp used for freshness; the
+// rolling ticker supplies display stats only. Both share one connection.
 package binance
 
 import (
@@ -12,6 +10,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -22,10 +22,10 @@ import (
 
 const (
 	// wsBase is the Binance spot combined-stream endpoint.
-	wsBase = "wss://stream.binance.com:9443/stream"
+	wsBase = "wss://stream.binance.com:443/stream"
 
 	// writeWait / pongWait / pingPeriod keep the connection healthy. Binance
-	// sends a ping every ~3 min and closes the socket if we don't pong; we also
+	// sends ping control frames; the default handler responds, and we also
 	// send our own pings to detect a dead peer quickly.
 	writeWait  = 10 * time.Second
 	pongWait   = 60 * time.Second
@@ -53,7 +53,7 @@ type streamMessage struct {
 // map[string]json.RawMessage and pull exact keys ourselves.
 type tickerEvent struct {
 	Symbol      string
-	LastPrice   json.Number
+	EventMs     int64
 	PriceChange json.Number
 	High        json.Number
 	Low         json.Number
@@ -69,7 +69,11 @@ func parseTicker(data json.RawMessage) (tickerEvent, error) {
 	}
 	var ev tickerEvent
 	_ = json.Unmarshal(raw["s"], &ev.Symbol)
-	ev.LastPrice = numFrom(raw["c"])
+	var err error
+	ev.EventMs, err = numFrom(raw["E"]).Int64()
+	if err != nil {
+		return tickerEvent{}, fmt.Errorf("invalid event time: %w", err)
+	}
 	ev.PriceChange = numFrom(raw["P"])
 	ev.High = numFrom(raw["h"])
 	ev.Low = numFrom(raw["l"])
@@ -96,21 +100,27 @@ func numFrom(r json.RawMessage) json.Number {
 
 // Client streams ticker updates for a set of assets.
 type Client struct {
-	assets    []string          // base symbols, e.g. ["BTC","ETH"]
-	quote     string            // e.g. "USDT"
-	streamMap map[string]string // "BTCUSDT" -> "BTC"
-	log       *slog.Logger
+	quote        string
+	streamMap    map[string]string // "BTCUSDT" -> "BTC"
+	lastTradeIDs map[string]int64  // owned by the Run goroutine, across reconnects
+	stats        map[string]tickerEvent
+	wsBase       string
+	log          *slog.Logger
 }
 
 // New builds a Client for the given base assets and quote asset.
 func New(assets []string, quote string, log *slog.Logger) *Client {
+	return newClient(assets, quote, log, wsBase)
+}
+
+func newClient(assets []string, quote string, log *slog.Logger, endpoint string) *Client {
 	quote = strings.ToUpper(quote)
 	streamMap := make(map[string]string, len(assets))
 	for _, a := range assets {
 		a = strings.ToUpper(a)
 		streamMap[a+quote] = a
 	}
-	return &Client{assets: assets, quote: quote, streamMap: streamMap, log: log}
+	return &Client{quote: quote, streamMap: streamMap, lastTradeIDs: make(map[string]int64), stats: make(map[string]tickerEvent), wsBase: endpoint, log: log}
 }
 
 // Run connects and streams until ctx is cancelled, reconnecting with backoff on
@@ -122,7 +132,11 @@ func (c *Client) Run(ctx context.Context, onPrice func(price.IndexPrice)) {
 		if ctx.Err() != nil {
 			return
 		}
+		started := time.Now()
 		err := c.connectAndStream(ctx, onPrice)
+		if time.Since(started) >= reconnectMax {
+			backoff = reconnectMin
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -154,10 +168,9 @@ func (c *Client) connectAndStream(ctx context.Context, onPrice func(price.IndexP
 		return fmt.Errorf("dial: %w", err)
 	}
 	defer conn.Close()
-
-	// A successful connection resets nothing here; backoff reset happens in Run
-	// only after we actually receive data would be stricter, but resetting on
-	// connect is fine for this feed.
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClose()
+	conn.SetReadLimit(1 << 20)
 	conn.SetReadDeadline(time.Now().Add(pongWait))
 	conn.SetPongHandler(func(string) error {
 		conn.SetReadDeadline(time.Now().Add(pongWait))
@@ -184,20 +197,35 @@ func (c *Client) connectAndStream(ctx context.Context, onPrice func(price.IndexP
 			c.log.Debug("skip unparsable frame", "err", err)
 			continue
 		}
-		ev, err := parseTicker(msg.Data)
-		if err != nil {
-			c.log.Debug("skip unparsable data", "err", err)
-			continue
+		now := time.Now()
+		switch {
+		case strings.HasSuffix(msg.Stream, "@ticker"):
+			ev, err := parseTicker(msg.Data)
+			if err == nil && msg.Stream == strings.ToLower(ev.Symbol)+"@ticker" &&
+				c.streamMap[ev.Symbol] != "" && price.CryptoEventPlausible(ev.EventMs, now) &&
+				ev.EventMs > c.stats[ev.Symbol].EventMs {
+				c.stats[ev.Symbol] = ev
+			}
+		case strings.HasSuffix(msg.Stream, "@aggTrade"):
+			var ev tradeEvent
+			if err := json.Unmarshal(msg.Data, &ev); err != nil ||
+				ev.Type != "aggTrade" || msg.Stream != strings.ToLower(ev.Symbol)+"@aggTrade" {
+				continue
+			}
+			asset, ok := c.streamMap[ev.Symbol]
+			if !ok {
+				continue
+			}
+			p, ok := c.normalize(asset, ev, now)
+			if !ok {
+				continue
+			}
+			if previous, exists := c.lastTradeIDs[ev.Symbol]; exists && *ev.ID <= previous {
+				continue
+			}
+			c.lastTradeIDs[ev.Symbol] = *ev.ID
+			onPrice(p)
 		}
-		asset, ok := c.streamMap[ev.Symbol]
-		if !ok {
-			continue
-		}
-		p, ok := c.normalize(asset, ev)
-		if !ok {
-			continue
-		}
-		onPrice(p)
 	}
 }
 
@@ -211,45 +239,55 @@ func (c *Client) pingLoop(ctx context.Context, conn *websocket.Conn) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
-			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait)); err != nil {
 				return
 			}
 		}
 	}
 }
 
-// normalize converts a raw Binance ticker into an IndexPrice, dropping updates
-// with an unparsable or non-positive last price.
-func (c *Client) normalize(asset string, ev tickerEvent) (price.IndexPrice, bool) {
-	last, err := strconv.ParseFloat(ev.LastPrice.String(), 64)
-	if err != nil || last <= 0 {
+type tradeEvent struct {
+	Type    string `json:"e"`
+	EventMs int64  `json:"E"` // distinguish case from the event type
+	Symbol  string `json:"s"`
+	Last    string `json:"p"`
+	ID      *int64 `json:"a"`
+	TimeMs  int64  `json:"T"`
+}
+
+func (c *Client) normalize(asset string, ev tradeEvent, now time.Time) (price.IndexPrice, bool) {
+	last, err := strconv.ParseFloat(ev.Last, 64)
+	if err != nil || last <= 0 || math.IsNaN(last) || math.IsInf(last, 0) ||
+		ev.ID == nil || *ev.ID < 0 || !price.CryptoEventPlausible(ev.TimeMs, now) {
 		return price.IndexPrice{}, false
 	}
-	return price.IndexPrice{
-		Asset:         asset,
-		Source:        "binance:" + strings.ToLower(ev.Symbol),
-		Last:          last,
-		ChangePercent: parseFloatOr(ev.PriceChange, 0),
-		High24h:       parseFloatOr(ev.High, 0),
-		Low24h:        parseFloatOr(ev.Low, 0),
-		QuoteVolume:   parseFloatOr(ev.QuoteVolume, 0),
-		TimestampMs:   time.Now().UnixMilli(),
-	}, true
+	p := price.IndexPrice{
+		Asset: asset, Source: "binance:" + strings.ToLower(ev.Symbol), QuoteAsset: c.quote,
+		Last: last, TimestampMs: ev.TimeMs,
+	}
+	stats := c.stats[ev.Symbol]
+	if price.CryptoEventPlausible(stats.EventMs, now) {
+		p.ChangePercent = parseFloatOr(stats.PriceChange, 0)
+		p.High24h = parseFloatOr(stats.High, 0)
+		p.Low24h = parseFloatOr(stats.Low, 0)
+		p.QuoteVolume = parseFloatOr(stats.QuoteVolume, 0)
+	}
+	return p, true
 }
 
 // streamURL builds the combined-stream URL, e.g.
-// wss://.../stream?streams=btcusdt@ticker/ethusdt@ticker
+// wss://.../stream?streams=btcusdt@aggTrade/btcusdt@ticker
 func (c *Client) streamURL() string {
-	parts := make([]string, 0, len(c.streamMap))
+	parts := make([]string, 0, len(c.streamMap)*2)
 	for sym := range c.streamMap {
-		parts = append(parts, strings.ToLower(sym)+"@ticker")
+		parts = append(parts, strings.ToLower(sym)+"@aggTrade", strings.ToLower(sym)+"@ticker")
 	}
-	return wsBase + "?streams=" + strings.Join(parts, "/")
+	sort.Strings(parts)
+	return c.wsBase + "?streams=" + strings.Join(parts, "/")
 }
 
 func parseFloatOr(n json.Number, def float64) float64 {
-	if f, err := strconv.ParseFloat(n.String(), 64); err == nil {
+	if f, err := strconv.ParseFloat(n.String(), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 		return f
 	}
 	return def

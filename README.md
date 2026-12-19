@@ -1,19 +1,16 @@
 # Price-Fetcher
 
 A small standalone service that streams live **index prices** into Redis, so
-every other service (backend, matching engine, bots, frontend API) reads **one
-shared price** instead of each hitting upstream providers independently.
+market-maker bots and their frontend index API read **one shared price**
+instead of each hitting upstream providers independently.
 
-> **Live deployment:** <https://price-fetcher-api.onrender.com>
-> — health & per-asset status at
-> [`/healthz`](https://price-fetcher-api.onrender.com/healthz).
+One Redis contract, with separate feeds:
 
-Two feeds, one Redis contract:
-
-- **Crypto** (BTC, ETH, SOL, BNB) — Binance combined WebSocket stream.
-- **FX / metals / energy / US stocks** (EURUSD, GBPUSD, AUDUSD, GOLD, SILVER,
-  CrudeOIL, AAPL.us, TSLA.us, NVDA.us) — [Live-Rates.com](https://live-rates.com)
-  REST API: one request carries every instrument, polled every ~2s.
+- **External crypto** (BTC, ETH, AVAX, LINK, SOL, DOGE, TAO, ADA, XRP):
+  Binance Global Spot USDT is primary; Coinbase Exchange Spot USDT is backup.
+- **BI2X:** the dedicated BI2X feed, unchanged.
+- **FX / metals / energy / US stocks:** optional Live-Rates.com polling,
+  disabled by default and unaffected by crypto failover.
 
 ## Why this exists
 
@@ -21,12 +18,13 @@ The platform previously derived prices from several independent sources — a
 hardcoded mock seed, per-component Binance calls in the browser, and the
 engine's own book — which drifted apart (e.g. header showing ~$64.7k while the
 trade panel showed ~$67.4k). This service gives a single authoritative index
-price with one upstream connection.
+price with centralized exchange connections and per-asset source selection.
 
 ## What it is (and isn't)
 
-- **Index / oracle price** — the external reference used for mark price,
-  funding, and liquidations. **This service owns it.**
+- **External index price** — this service publishes the reference that
+  market-maker bots quote around. It does not directly set the matching
+  engine’s mark: that is derived from matching-engine market data.
 - **Order-book / last-trade price** — produced by the matching engine from real
   orders. **This service does NOT touch it.**
 
@@ -36,15 +34,30 @@ turn the exchange into a mirror with no real liquidity.
 ## How it works
 
 ```
-Binance combined WS stream ──────┐
-  (crypto: <ASSET>usdt@ticker)   │
-                                 ├──> price-fetcher ──> Redis ──> backend / engine / bots / frontend
-Live-Rates.com REST /api/price ──┘    (this service)    (SET + PUBLISH)
-  (FX/metals/oil/stocks)
+Binance Spot USDT (primary) ─────┐
+Coinbase Exchange USDT (backup) ─┴── per-asset selector ─┐
+Dedicated BI2X feed ────────────────────────────────────┼──> Redis (SET + PUBLISH)
+Live-Rates.com REST ────────────────────────────────────┘
 ```
 
-- Crypto rides ONE WebSocket connection (combined stream) with automatic
-  reconnect + exponential backoff and ping/pong keepalive.
+- Both crypto connections run independently. Binance aggregate trades are the
+  price source; its rolling tickers supply display stats only. Coinbase ticker
+  trade events are eligible only for confirmed, tradeable USDT products.
+- A crypto trade becomes ineligible at four seconds old. The selector accepts
+  only fresh, correctly denominated, positive finite prices and never republishes
+  an old trade with a new time. If both sources are stale, it stops publishing
+  for that asset. Redis retains the previous timestamp until the key expires.
+- Sustained Binance recovery (at least three valid events across at least two
+  seconds) is required before returning from a still-fresh Coinbase feed. If
+  Coinbase is stale, a fresh Binance event can take over immediately. A switch
+  cannot publish a timestamp that is equal to or older than the last one sent.
+- Coinbase product discovery excludes unavailable markets without affecting
+  the other USDT pairs. TAO-USDT is mapped but absent from the checked Coinbase
+  catalog; TAO has no secondary price unless Coinbase lists it and streams a
+  fresh trade. No pair is substituted with a USD market.
+- Both upstream crypto sources really quote USDT. The existing BI2XUSD trading
+  and settlement currency is not renamed or changed; the platform defines its
+  quote unit at 1:1 with USDT. No fiat-USD or USDT/USD FX conversion is assumed.
 - Non-crypto instruments poll Live-Rates.com `/api/price` every
   `LIVERATES_POLL_INTERVAL` (default 1s → 1 req/s, at their
   1 req/s fair-use throttle). The published index price is the **bid/ask
@@ -53,7 +66,7 @@ Live-Rates.com REST /api/price ──┘    (this service)    (SET + PUBLISH)
 - Instrument symbols are CASE-SENSITIVE at live-rates (`CrudeOIL`, not
   `CRUDEOIL`; `AAPL.us`, not `aapl.us`). FX quotes echo back slashed
   (`EUR/USD`) but are matched and published as `EURUSD`.
-- For each tick from either feed it writes to Redis in a single pipeline:
+- For each selected index publication it writes to Redis in a single pipeline:
   - `SET  price:<ASSET>` → JSON, with a short TTL (default 30s).
   - `PUBLISH price.<ASSET>` → JSON, for push consumers.
 
@@ -65,6 +78,7 @@ Live-Rates.com REST /api/price ──┘    (this service)    (SET + PUBLISH)
 {
   "asset": "BTC",
   "source": "binance:btcusdt",
+  "quote_asset": "USDT",
   "last": 64711.05,
   "change_percent": 1.08,
   "high_24h": 64967.25,
@@ -74,7 +88,8 @@ Live-Rates.com REST /api/price ──┘    (this service)    (SET + PUBLISH)
 }
 ```
 
-**Consumers must check `timestamp_ms`.** If it is older than your freshness
+For crypto, `timestamp_ms` is the actual venue trade time. **Consumers must
+check `timestamp_ms`.** If it is older than your freshness
 threshold, treat the price as stale — in particular, do NOT liquidate on a
 frozen price. The key TTL is a backstop; the timestamp is the real guard.
 
@@ -89,13 +104,13 @@ All via environment (or a local `.env`). Only `REDIS_SERVICE_URI` is required.
 | Var | Default | Meaning |
 |---|---|---|
 | `REDIS_SERVICE_URI` | — | `rediss://` (TLS) or `redis://` connection string |
-| `ASSETS` | built-in list | **Crypto** base symbols (Binance), e.g. `BTC,ETH,SOL` |
-| `PRICE_QUOTE` | `USDT` | Binance quote asset for stream names |
+| `ASSETS` | built-in list | **External crypto** base symbols (both venues), e.g. `BTC,ETH,SOL` |
+| `PRICE_QUOTE` | `USDT` | Must be USDT for both crypto venues |
 | `PRICE_KEY_PREFIX` | `price` | Namespace for keys (`price:BTC`) / channels (`price.BTC`) |
 | `PRICE_STALE_TTL` | `30` | Latest-key TTL; seconds (`30`) or duration (`30s`) |
 | `PRICE_HEALTH_ADDR` | `:8083` | Listen address for `/healthz` |
-| `LIVERATES_API_KEY` | — | Live-Rates.com API key (**required**) — supplies all non-crypto instruments |
-| `LIVERATES_INSTRUMENTS` | built-in list | Non-crypto symbols, **case-sensitive**: `EURUSD,GOLD,CrudeOIL,AAPL.us…` |
+| `LIVERATES_API_KEY` | — | Live-Rates.com API key (required only if instruments are enabled) — supplies all non-crypto instruments |
+| `LIVERATES_INSTRUMENTS` | none | Non-crypto symbols, **case-sensitive**: `EURUSD,GOLD,CrudeOIL,AAPL.us…` |
 | `LIVERATES_BASE_URL` | `https://www.live-rates.com` | API base; pin `eu.`/`us.`/`as.` regional host for lower latency |
 | `LIVERATES_POLL_INTERVAL` | `1` | REST poll cadence; seconds (`1`) or duration (`1s`) |
 
@@ -111,14 +126,13 @@ go build -o price-fetcher ./cmd/fetcher && ./price-fetcher
 ## Health
 
 `GET /healthz` returns `200` once at least one asset has a fresh (<30s) price,
-`503` otherwise, with a per-asset age breakdown:
+`503` otherwise, with a per-asset age breakdown. A fresh BI2X alone can keep
+the liveness response at 200; inspect the specific external assets and their
+trade timestamps rather than treating HTTP 200 as proof that every feed is fresh:
 
 ```json
-{ "ok": true, "assets": { "BTC": { "last": 64711.05, "age_ms": 420, "updated_at": "..." } } }
+{ "ok": true, "assets": { "BTC": { "last": 64711.05, "age_ms": 420, "updated_at": "...", "source": "binance:btcusdt", "quote_asset": "USDT" } } }
 ```
-
-Try it on the live instance:
-<https://price-fetcher-api.onrender.com/healthz>
 
 ## Consuming the price (examples)
 
@@ -135,8 +149,9 @@ sub := rdb.Subscribe(ctx, "price.BTC")
 for msg := range sub.Channel() { /* unmarshal msg.Payload */ }
 ```
 
-## Next steps (not done here)
+## Local verification
 
-- Point the backend/frontend index+mark price at these keys.
-- Reconcile the engine's BTC-USDC book to this index (re-seed/peg).
-- Add a multi-source median (Binance + others) behind the same key contract.
+Run `go test -race ./...` and `go vet ./...`. The suite exercises both clients
+against local WebSocket/catalog fixtures and checks asset isolation, stale
+handling, duplicate/reordered event rejection, unsupported TAO, and failback.
+No production feed is contacted by the tests.

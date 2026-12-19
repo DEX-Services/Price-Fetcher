@@ -20,11 +20,11 @@ type Config struct {
 	RedisURI string
 
 	// Assets is the list of base symbols to track, e.g. ["BTC","ETH","SOL"].
-	// Each is mapped to a Binance <ASSET>USDT spot ticker stream.
+	// Each maps to Binance <ASSET>USDT and Coinbase <ASSET>-USDT.
 	Assets []string
 
-	// Quote is the Binance quote asset used to build stream names (USDT is the
-	// most liquid and is treated as ~USD for index purposes).
+	// Quote is the crypto quote basis. USDT is required for both venues;
+	// failover must never substitute a differently denominated pair.
 	Quote string
 
 	// KeyPrefix namespaces every Redis key written by this service, e.g.
