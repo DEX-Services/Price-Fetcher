@@ -59,6 +59,11 @@ func main() {
 	slog.SetDefault(log)
 
 	cfg := config.Load()
+	trustedBI2XSource := strings.TrimSpace(os.Getenv("BITDX_V2_BI2X_SOURCE_URL"))
+	if trustedBI2XSource != "" && cfg.KeyPrefix == "v2mark" {
+		log.Error("reserved prefix v2mark cannot be used by legacy price feed")
+		os.Exit(1)
+	}
 	if !strings.EqualFold(cfg.Quote, failover.Quote) {
 		log.Error("crypto index supports USDT pairs only", "configured_quote", cfg.Quote)
 		os.Exit(1)
@@ -156,6 +161,23 @@ func main() {
 	if cfg.BitDxFeedEnabled {
 		bdClient := bitdxfeed.New(cfg.BitDxFeedAsset, cfg.BitDxFeedURL, cfg.BitDxFeedPoll, log)
 		go bdClient.Run(ctx, onPrice)
+	}
+
+	// The trusted Futures V2 index is an explicit, default-off source.
+	// Never substitute the legacy BI2X quote or change bot channels.
+	if trustedBI2XSource != "" {
+		trusted, err := bitdxfeed.NewTrustedClient(trustedBI2XSource)
+		if err != nil {
+			log.Error("invalid BI2X V2 index source", "err", err)
+			os.Exit(1)
+		}
+		writer, err := bitdxfeed.NewTrustedRedisWriter(cfg.RedisURI)
+		if err != nil {
+			log.Error("invalid BI2X V2 index Redis", "err", err)
+			os.Exit(1)
+		}
+		defer writer.Close()
+		go trusted.Run(ctx, time.Second, writer.Publish, log)
 	}
 
 	// Both venues stay connected. Only the fresh selected USDT feed may

@@ -155,3 +155,25 @@ Run `go test -race ./...` and `go vet ./...`. The suite exercises both clients
 against local WebSocket/catalog fixtures and checks asset isolation, stale
 handling, duplicate/reordered event rejection, unsupported TAO, and failback.
 No production feed is contacted by the tests.
+
+### BI2X Futures V2 trusted index (off by default)
+
+The ordinary BI2X price for existing bots remains on `price:BI2X` and its
+existing pub/sub channel. For the isolated Futures V2 candidate, the separate
+`BITDX_V2_BI2X_SOURCE_URL` setting enables a poller of an explicitly approved
+HTTPS source. Redirects are not followed. The incoming instrument must be
+exactly `BI2X/BI2XUSD`; the checked-in synthetic feed's `BI2X/BIUSDB` response
+is deliberately not an authorized substitute.
+
+The poller writes only `v2mark:BI2X` (no public channel). The frame's source is
+`bitdxfeed:BI2X`, its quote is `BI2XUSD`, and the exact original upstream
+timestamp and decimal price are carried into the JSON. The Redis write checks
+its own clock and prior frame atomically. Duplicate or older events do not
+extend the key's expiration; the maximum lifetime is four seconds from the
+original tick. An expired, invalid, missing, or wrong-quote mark is not
+replaced with the legacy price.
+
+For the native reproduction, set `BITDX_PRICE_FETCHER_TEST_REDIS_BIN` to a
+local Redis 7 executable and run
+`go test -race ./internal/bitdxfeed -run '^TestTrustedBI2X'`. The integration
+test starts a disposable Redis Unix socket and a local HTTPS server.
