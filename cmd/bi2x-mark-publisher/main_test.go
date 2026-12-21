@@ -31,7 +31,7 @@ func TestPublisherDefaultOffAndProtectsConfig(t *testing.T) {
 	p := filepath.Join(dir, "publisher.json")
 	data := config{Version: 1, Mode: mode, HostRef: "isolated-host", ReleaseRef: "isolated-candidate",
 		NotBeforeUTC: now.Add(-time.Minute).Format(time.RFC3339Nano), ExpiresUTC: now.Add(time.Minute).Format(time.RFC3339Nano),
-		SourceURL: "https://127.0.0.1:4444/tick", RedisURI: "rediss://example.invalid:6380/0", RedisSPKI: "fixture", RedisCAPEM: []byte("fixture")}
+		SourceURL: "https://127.0.0.1:4444/tick", RedisURI: "rediss://example.invalid:6380/0", SourceCAPEM: []byte("fixture"), RedisSPKI: "fixture", RedisCAPEM: []byte("fixture")}
 	b, e := json.Marshal(data)
 	if e != nil {
 		t.Fatal(e)
