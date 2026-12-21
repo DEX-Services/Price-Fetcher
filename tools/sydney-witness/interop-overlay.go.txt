@@ -1,0 +1,47 @@
+package main
+
+import (
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestNativeStandalonePublisherWitnessInterop(t *testing.T) {
+	root := os.Getenv("BITDX_BI2X_WRITER_INTEROP_ROOT")
+	if root == "" {
+		t.Skip("requires isolated Sydney publisher-only test fixture")
+	}
+	real, e := filepath.EvalSymlinks(root)
+	if e != nil || root != real || filepath.Dir(root) != "/tmp" || !strings.HasPrefix(filepath.Base(root), "bitdx-syd-bi2x-writer-") {
+		t.Fatal("unapproved test scratch")
+	}
+	st, e := os.Stat(root)
+	if e != nil || !protectedV2Directory(root, st, uint32(os.Getuid())) {
+		t.Fatal("unsafe isolated root")
+	}
+	b, e := os.ReadFile(filepath.Join(root, "fixture-marker"))
+	if e != nil || string(b) != "BITDX_STANDALONE_WRITER_NATIVE_V1\n" {
+		t.Fatal("wrong fixture")
+	}
+	d := filepath.Join(root, "witness")
+	pin, e := os.ReadFile(filepath.Join(d, "approved-config.sha256"))
+	if e != nil || len(pin) != 65 {
+		t.Fatal("missing fixture-only config commitment")
+	}
+	args := []string{"--approval-ref", "isolated-sydney-standalone-writer", "--config-sha256", strings.TrimSpace(string(pin))}
+	path := filepath.Join(root, "witness-proof.json")
+	var err error
+	var dst io.WriteCloser
+	dst, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if code := runProtectedBI2XWitness(args, d, uint32(os.Getuid()), time.Now, observeProtectedBI2XWitness, dst, os.Stderr); code != 0 {
+		t.Fatal("exact witness core refused protected fixture", code)
+	}
+	t.Log("standalone candidate used the real approved witness core over native pinned TLS Redis")
+}

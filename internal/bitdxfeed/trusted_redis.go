@@ -42,6 +42,14 @@ type TrustedRedisWriter struct{ client *redis.Client }
 const TrustedRedisWriterUser = "bitdx-v2-bi2x-writer"
 
 func trustedRedisOptions(redisURI, legacyRedisURI string, caPEM []byte, serverSPKI string) (*redis.Options, error) {
+	legacy, err := redis.ParseURL(legacyRedisURI)
+	if err != nil || legacy.Username == TrustedRedisWriterUser {
+		return nil, errors.New("BI2X trusted index needs dedicated, independently pinned TLS Redis access")
+	}
+	return standaloneTrustedRedisOptions(redisURI, caPEM, serverSPKI)
+}
+
+func standaloneTrustedRedisOptions(redisURI string, caPEM []byte, serverSPKI string) (*redis.Options, error) {
 	invalid := errors.New("BI2X trusted index needs dedicated, independently pinned TLS Redis access")
 	pin, err := hex.DecodeString(serverSPKI)
 	if err != nil || len(pin) != sha256.Size || hex.EncodeToString(pin) != serverSPKI ||
@@ -61,10 +69,6 @@ func trustedRedisOptions(redisURI, legacyRedisURI string, caPEM []byte, serverSP
 	}
 	password, supplied := dst.User.Password()
 	if !supplied || password == "" {
-		return nil, invalid
-	}
-	legacy, err := redis.ParseURL(legacyRedisURI)
-	if err != nil || legacy.Username == TrustedRedisWriterUser {
 		return nil, invalid
 	}
 	options, err := redis.ParseURL(redisURI)
@@ -95,6 +99,18 @@ func NewTrustedRedisWriter(redisURI, legacyRedisURI string, caPEM []byte, server
 	options, err := trustedRedisOptions(redisURI, legacyRedisURI, caPEM, serverSPKI)
 	if err != nil {
 		return nil, err
+	}
+	return &TrustedRedisWriter{client: redis.NewClient(options)}, nil
+}
+
+// NewStandaloneTrustedRedisWriter has no legacy Redis connection or fallback.
+func NewStandaloneTrustedRedisWriter(redisURI string, caPEM []byte, serverSPKI string) (*TrustedRedisWriter, error) {
+	options, err := standaloneTrustedRedisOptions(redisURI, caPEM, serverSPKI)
+	if err != nil {
+		return nil, err
+	}
+	if len(options.Password) < 32 || len(options.Password) > 256 {
+		return nil, errors.New("BI2X publisher-only access requires an independently generated credential")
 	}
 	return &TrustedRedisWriter{client: redis.NewClient(options)}, nil
 }
