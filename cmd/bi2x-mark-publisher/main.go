@@ -154,6 +154,9 @@ func publisherArgs(args []string) (string, string, bool) {
 }
 
 func run(args []string, out, errOut io.Writer) int {
+	if len(args) > 0 && args[0] == "--standing-config" {
+		return runStanding(args, out, errOut)
+	}
 	if len(args) == 1 && args[0] == "--help" {
 		io.WriteString(out, usage+"\n")
 		return 0

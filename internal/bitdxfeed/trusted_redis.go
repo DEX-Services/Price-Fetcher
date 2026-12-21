@@ -134,3 +134,53 @@ func (w *TrustedRedisWriter) Publish(ctx context.Context, tick TrustedTick) erro
 	}
 	return nil
 }
+
+const publishStandingTrustedBI2XLua = `
+local event = tonumber(ARGV[1])
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+local leaseStart = tonumber(ARGV[4])
+local leaseEnd = tonumber(ARGV[5])
+if not leaseStart or not leaseEnd or leaseStart > now or leaseEnd <= now then return -1 end
+local deadline = math.min(event + tonumber(ARGV[2]), leaseEnd)
+if event > now or deadline <= now then return -1 end
+local prior = redis.call('GET', KEYS[1])
+if prior then
+  local ok, tick = pcall(cjson.decode, prior)
+  if not ok or type(tick) ~= 'table' or type(tick.timestamp_ms) ~= 'number' or
+    tick.asset ~= 'BI2X' or tick.source ~= 'bitdxfeed:BI2X' or tick.quote_asset ~= 'BI2XUSD' then
+    return redis.error_reply('invalid prior BI2X trusted mark')
+  end
+  if tick.timestamp_ms >= event then return 0 end
+end
+redis.call('SET', KEYS[1], ARGV[3], 'PXAT', deadline)
+return 1
+`
+
+// PublishStanding authorizes this specific mark against Redis TIME as well as
+// the process's checked approval. Expiry cannot be bypassed by a delayed
+// reply, and the accepted key cannot outlive the original event or its lease.
+func (w *TrustedRedisWriter) PublishStanding(ctx context.Context, tick TrustedTick, leaseStart, leaseEnd time.Time) error {
+	if w == nil || w.client == nil || ctx == nil || !leaseEnd.After(leaseStart) || leaseEnd.Sub(leaseStart) > 15*time.Minute {
+		return errTrustedBI2XQuote
+	}
+	now := time.Now()
+	if now.Before(leaseStart) || !now.Before(leaseEnd) {
+		return errTrustedBI2XQuote
+	}
+	raw, err := tick.WireJSON(now)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	applied, err := w.client.Eval(ctx, publishStandingTrustedBI2XLua, []string{TrustedRedisKey}, tick.TimestampMs,
+		TrustedBI2XMaxAge.Milliseconds(), string(raw), leaseStart.UnixMilli(), leaseEnd.UnixMilli()).Int()
+	if err != nil {
+		return err
+	}
+	if applied < 0 {
+		return errTrustedBI2XQuote
+	}
+	return nil
+}
