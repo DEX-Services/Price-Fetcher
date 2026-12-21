@@ -30,6 +30,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -50,6 +52,36 @@ import (
 	"github.com/joho/godotenv"
 )
 
+// With neither setting, this path is not constructed or contacted. Never
+// substitute the ordinary Redis URI for a missing protected destination.
+func trustedBI2XConfig(source, redisURI, caFile, serverSPKI, legacyRedisURI string) (*bitdxfeed.TrustedClient, *bitdxfeed.TrustedRedisWriter, error) {
+	if source == "" && redisURI == "" && caFile == "" && serverSPKI == "" {
+		return nil, nil, nil
+	}
+	trusted, err := bitdxfeed.NewTrustedClient(source)
+	if err != nil {
+		return nil, nil, err
+	}
+	ca, err := os.Open(caFile)
+	if err != nil {
+		return nil, nil, errors.New("approved BI2X Redis CA unavailable")
+	}
+	defer ca.Close()
+	st, err := ca.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() < 1 || st.Size() > 64<<10 {
+		return nil, nil, errors.New("approved BI2X Redis CA unavailable")
+	}
+	caPEM, err := io.ReadAll(io.LimitReader(ca, (64<<10)+1))
+	if err != nil {
+		return nil, nil, errors.New("approved BI2X Redis CA unavailable")
+	}
+	writer, err := bitdxfeed.NewTrustedRedisWriter(redisURI, legacyRedisURI, caPEM, serverSPKI)
+	if err != nil {
+		return nil, nil, err
+	}
+	return trusted, writer, nil
+}
+
 func main() {
 	// Load .env if present (matches backend/engine convention). Ignore error:
 	// in production env vars are set directly.
@@ -59,10 +91,22 @@ func main() {
 	slog.SetDefault(log)
 
 	cfg := config.Load()
-	trustedBI2XSource := strings.TrimSpace(os.Getenv("BITDX_V2_BI2X_SOURCE_URL"))
-	if trustedBI2XSource != "" && cfg.KeyPrefix == "v2mark" {
+	if cfg.KeyPrefix == "v2mark" {
 		log.Error("reserved prefix v2mark cannot be used by legacy price feed")
 		os.Exit(1)
+	}
+	trustedBI2XSource := strings.TrimSpace(os.Getenv("BITDX_V2_BI2X_SOURCE_URL"))
+	trustedBI2XRedis := strings.TrimSpace(os.Getenv("BITDX_V2_BI2X_REDIS_URI"))
+	trustedBI2XCA := strings.TrimSpace(os.Getenv("BITDX_V2_BI2X_REDIS_CA_FILE"))
+	trustedBI2XServerPin := strings.TrimSpace(os.Getenv("BITDX_V2_BI2X_REDIS_SPKI_SHA256"))
+	trusted, trustedWriter, trustedErr := trustedBI2XConfig(trustedBI2XSource, trustedBI2XRedis, trustedBI2XCA, trustedBI2XServerPin, cfg.RedisURI)
+	if trustedErr != nil {
+		// Opt-in failure stops only the V2 path. Never carry legacy prices
+		// into it or interrupt standard bot/index publication.
+		log.Error("protected BI2X index disabled by invalid configuration", "error", trustedErr)
+	}
+	if trustedWriter != nil {
+		defer trustedWriter.Close()
 	}
 	if !strings.EqualFold(cfg.Quote, failover.Quote) {
 		log.Error("crypto index supports USDT pairs only", "configured_quote", cfg.Quote)
@@ -165,19 +209,8 @@ func main() {
 
 	// The trusted Futures V2 index is an explicit, default-off source.
 	// Never substitute the legacy BI2X quote or change bot channels.
-	if trustedBI2XSource != "" {
-		trusted, err := bitdxfeed.NewTrustedClient(trustedBI2XSource)
-		if err != nil {
-			log.Error("invalid BI2X V2 index source", "err", err)
-			os.Exit(1)
-		}
-		writer, err := bitdxfeed.NewTrustedRedisWriter(cfg.RedisURI)
-		if err != nil {
-			log.Error("invalid BI2X V2 index Redis", "err", err)
-			os.Exit(1)
-		}
-		defer writer.Close()
-		go trusted.Run(ctx, time.Second, writer.Publish, log)
+	if trusted != nil && trustedWriter != nil {
+		go trusted.Run(ctx, time.Second, trustedWriter.Publish, log)
 	}
 
 	// Both venues stay connected. Only the fresh selected USDT feed may

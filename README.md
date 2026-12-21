@@ -160,10 +160,22 @@ No production feed is contacted by the tests.
 
 The ordinary BI2X price for existing bots remains on `price:BI2X` and its
 existing pub/sub channel. For the isolated Futures V2 candidate, the separate
-`BITDX_V2_BI2X_SOURCE_URL` setting enables a poller of an explicitly approved
-HTTPS source. Redirects are not followed. The incoming instrument must be
-exactly `BI2X/BI2XUSD`; the checked-in synthetic feed's `BI2X/BIUSDB` response
-is deliberately not an authorized substitute.
+`BITDX_V2_BI2X_SOURCE_URL`, `BITDX_V2_BI2X_REDIS_URI`,
+`BITDX_V2_BI2X_REDIS_CA_FILE`, and `BITDX_V2_BI2X_REDIS_SPKI_SHA256` must all
+be explicitly set. The last two pin the protected TLS Redis server using
+an operator-provisioned CA bundle and lowercase public-key SHA-256. The verified BitDx-origin tick path is
+`https://bitdx-feed.onrender.com/tick`; no upstream or Redis destination is
+enabled by default. Redirects are not followed. Accepted ticks must contain
+the exact `BI2X/BI2XUSD` instrument and the source's original millisecond
+timestamp; `BI2X/BIUSDB`, other assets, or poll time cannot substitute.
+
+Use a certificate- and hostname-verifying `rediss` connection and separate
+Redis ACL principal `bitdx-v2-bi2x-writer` with database zero and write access
+only to `v2mark:BI2X`. The ordinary Redis credentials may not use that
+principal, nor can the ordinary key prefix be `v2mark`. Supplying incomplete
+protected settings or an unauthorized connection leaves protected publishing off; the normal legacy feed continues. Provision and audit the
+writer ACL and independent reader before enablement. Do not put test secrets
+into host configuration.
 
 The poller writes only `v2mark:BI2X` (no public channel). The frame's source is
 `bitdxfeed:BI2X`, its quote is `BI2XUSD`, and the exact original upstream

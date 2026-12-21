@@ -1,8 +1,15 @@
 package bitdxfeed
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"errors"
+	"net/url"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -30,12 +37,65 @@ return 1
 
 type TrustedRedisWriter struct{ client *redis.Client }
 
-func NewTrustedRedisWriter(redisURI string) (*TrustedRedisWriter, error) {
-	options, err := redis.ParseURL(redisURI)
-	if err != nil {
-		return nil, errors.New("invalid BI2X trusted index Redis connection")
+// TrustedRedisWriterUser must be provisioned independently with access only
+// to the exact BI2X mark. Do not grant this principal the legacy price space.
+const TrustedRedisWriterUser = "bitdx-v2-bi2x-writer"
+
+func trustedRedisOptions(redisURI, legacyRedisURI string, caPEM []byte, serverSPKI string) (*redis.Options, error) {
+	invalid := errors.New("BI2X trusted index needs dedicated, independently pinned TLS Redis access")
+	pin, err := hex.DecodeString(serverSPKI)
+	if err != nil || len(pin) != sha256.Size || hex.EncodeToString(pin) != serverSPKI ||
+		bytes.Equal(pin, make([]byte, sha256.Size)) || len(caPEM) < 1 || len(caPEM) > 64<<10 {
+		return nil, invalid
 	}
+	pins := x509.NewCertPool()
+	if !pins.AppendCertsFromPEM(caPEM) {
+		return nil, invalid
+	}
+	dst, err := url.Parse(redisURI)
+	if err != nil || dst.Scheme != "rediss" || dst.Hostname() == "" || dst.Opaque != "" ||
+		dst.User == nil || dst.User.Username() != TrustedRedisWriterUser || dst.RawQuery != "" ||
+		dst.ForceQuery || dst.Fragment != "" || dst.RawPath != "" ||
+		(dst.Path != "" && dst.Path != "/" && dst.Path != "/0") {
+		return nil, invalid
+	}
+	password, supplied := dst.User.Password()
+	if !supplied || password == "" {
+		return nil, invalid
+	}
+	legacy, err := redis.ParseURL(legacyRedisURI)
+	if err != nil || legacy.Username == TrustedRedisWriterUser {
+		return nil, invalid
+	}
+	options, err := redis.ParseURL(redisURI)
+	if err != nil || options.TLSConfig == nil || options.TLSConfig.InsecureSkipVerify ||
+		options.TLSConfig.ServerName != dst.Hostname() || options.DB != 0 {
+		return nil, invalid
+	}
+	options.TLSConfig.MinVersion = tls.VersionTLS13
+	options.TLSConfig.RootCAs = pins
+	options.TLSConfig.VerifyConnection = func(c tls.ConnectionState) error {
+		if len(c.VerifiedChains) == 0 || len(c.PeerCertificates) == 0 {
+			return invalid
+		}
+		got := sha256.Sum256(c.PeerCertificates[0].RawSubjectPublicKeyInfo)
+		if subtle.ConstantTimeCompare(got[:], pin) != 1 {
+			return invalid
+		}
+		return nil
+	}
+	options.Protocol = 2
+	options.DisableIndentity = true
+	options.MaxRetries = -1
 	options.PoolSize = 1
+	return options, nil
+}
+
+func NewTrustedRedisWriter(redisURI, legacyRedisURI string, caPEM []byte, serverSPKI string) (*TrustedRedisWriter, error) {
+	options, err := trustedRedisOptions(redisURI, legacyRedisURI, caPEM, serverSPKI)
+	if err != nil {
+		return nil, err
+	}
 	return &TrustedRedisWriter{client: redis.NewClient(options)}, nil
 }
 
