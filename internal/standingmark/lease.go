@@ -104,6 +104,13 @@ func privateDir(p string, exclusive bool) bool {
 	}
 	return (st.Uid == u || st.Uid == 0) && i.Mode().Perm()&0022 == 0
 }
+func checkedFile(st os.FileInfo, u uint32, max int64, exactOwner bool) bool {
+	if st == nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Size() > max {
+		return false
+	}
+	own, ok := st.Sys().(*syscall.Stat_t)
+	return ok && own.Nlink == 1 && (own.Uid == u || (!exactOwner && own.Uid == 0))
+}
 func readProtected(path string, max int64, exactOwner bool) ([]byte, error) {
 	if !privatePath(path) || !privateDir(filepath.Dir(path), exactOwner) {
 		return nil, ErrUnavailable
@@ -122,24 +129,29 @@ func readProtected(path string, max int64, exactOwner bool) ([]byte, error) {
 	if !ok || (owner.Uid != u && (exactOwner || owner.Uid != 0)) {
 		return nil, ErrUnavailable
 	}
-	f, e := root.OpenFile(filepath.Base(path), syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	name := filepath.Base(path)
+	before, e := root.Lstat(name)
 	if errors.Is(e, os.ErrNotExist) {
 		return nil, os.ErrNotExist
 	}
+	if e != nil || !checkedFile(before, u, max, exactOwner) || before.Size() < 1 {
+		return nil, ErrUnavailable
+	}
+	f, e := root.OpenFile(name, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if e != nil {
 		return nil, ErrUnavailable
 	}
 	defer f.Close()
 	st, e := f.Stat()
-	if e != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Size() < 1 || st.Size() > max {
-		return nil, ErrUnavailable
-	}
-	fowner, ok := st.Sys().(*syscall.Stat_t)
-	if !ok || fowner.Nlink != 1 || (fowner.Uid != u && (exactOwner || fowner.Uid != 0)) {
+	if e != nil || !checkedFile(st, u, max, exactOwner) || !os.SameFile(before, st) || st.Size() != before.Size() {
 		return nil, ErrUnavailable
 	}
 	b, e := io.ReadAll(io.LimitReader(f, max+1))
 	if e != nil || int64(len(b)) != st.Size() {
+		return nil, ErrUnavailable
+	}
+	after, e := root.Lstat(name)
+	if e != nil || !checkedFile(after, u, max, exactOwner) || !os.SameFile(st, after) || after.Size() != st.Size() || !after.ModTime().Equal(st.ModTime()) {
 		return nil, ErrUnavailable
 	}
 	return b, nil
@@ -165,7 +177,16 @@ func Open(p Pins) (*Store, error) {
 		return nil, ErrUnavailable
 	}
 	defer r.Close()
-	fd, e := r.OpenFile("standing.lock", syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	const lockName = "standing.lock"
+	u := uint32(os.Geteuid())
+	seen, e := r.Lstat(lockName)
+	flags := syscall.O_RDWR | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	if errors.Is(e, os.ErrNotExist) {
+		flags |= syscall.O_CREAT | syscall.O_EXCL
+	} else if e != nil || !checkedFile(seen, u, 0, true) || seen.Size() != 0 {
+		return nil, ErrUnavailable
+	}
+	fd, e := r.OpenFile(lockName, flags, 0600)
 	if e != nil {
 		return nil, ErrUnavailable
 	}
@@ -176,12 +197,14 @@ func Open(p Pins) (*Store, error) {
 		}
 	}()
 	st, e := fd.Stat()
-	if e != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 {
+	if e != nil || !checkedFile(st, u, 0, true) || st.Size() != 0 || (seen != nil && !os.SameFile(seen, st)) {
 		return nil, ErrUnavailable
 	}
-	own, ok := st.Sys().(*syscall.Stat_t)
-	if !ok || own.Uid != uint32(os.Geteuid()) || own.Nlink != 1 ||
-		syscall.Flock(int(fd.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+	if syscall.Flock(int(fd.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		return nil, ErrUnavailable
+	}
+	final, e := r.Lstat(lockName)
+	if e != nil || !checkedFile(final, u, 0, true) || !os.SameFile(st, final) {
 		return nil, ErrUnavailable
 	}
 	p.Issuer = bytes.Clone(p.Issuer)
