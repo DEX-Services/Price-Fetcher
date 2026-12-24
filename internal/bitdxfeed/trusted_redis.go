@@ -160,27 +160,28 @@ return 1
 // PublishStanding authorizes this specific mark against Redis TIME as well as
 // the process's checked approval. Expiry cannot be bypassed by a delayed
 // reply, and the accepted key cannot outlive the original event or its lease.
-func (w *TrustedRedisWriter) PublishStanding(ctx context.Context, tick TrustedTick, leaseStart, leaseEnd time.Time) error {
+// The bool reports a new Redis write; a prior or equal mark is a no-op.
+func (w *TrustedRedisWriter) PublishStanding(ctx context.Context, tick TrustedTick, leaseStart, leaseEnd time.Time) (bool, error) {
 	if w == nil || w.client == nil || ctx == nil || !leaseEnd.After(leaseStart) || leaseEnd.Sub(leaseStart) > 15*time.Minute {
-		return errTrustedBI2XQuote
+		return false, errTrustedBI2XQuote
 	}
 	now := time.Now()
 	if now.Before(leaseStart) || !now.Before(leaseEnd) {
-		return errTrustedBI2XQuote
+		return false, errTrustedBI2XQuote
 	}
 	raw, err := tick.WireJSON(now)
 	if err != nil {
-		return err
+		return false, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	applied, err := w.client.Eval(ctx, publishStandingTrustedBI2XLua, []string{TrustedRedisKey}, tick.TimestampMs,
 		TrustedBI2XMaxAge.Milliseconds(), string(raw), leaseStart.UnixMilli(), leaseEnd.UnixMilli()).Int()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if applied < 0 {
-		return errTrustedBI2XQuote
+		return false, errTrustedBI2XQuote
 	}
-	return nil
+	return applied == 1, nil
 }

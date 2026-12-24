@@ -34,7 +34,7 @@ type standingPollSource interface {
 	CloseIdleConnections()
 }
 type standingDestination interface {
-	PublishStanding(context.Context, bitdxfeed.TrustedTick, time.Time, time.Time) error
+	PublishStanding(context.Context, bitdxfeed.TrustedTick, time.Time, time.Time) (bool, error)
 	Close() error
 }
 
@@ -125,7 +125,8 @@ func runStandingLoop(ctx context.Context, s *standingmark.Store, src standingPol
 			// cannot make this process replay an older producer observation.
 			floor = tick.TimestampMs
 			op, end := context.WithDeadline(ctx, current.Deadline())
-			if dst.PublishStanding(op, tick, time.UnixMilli(current.NotBeforeUnixMS), current.Deadline()) == nil && markedGeneration != current.Generation {
+			written, publishErr := dst.PublishStanding(op, tick, time.UnixMilli(current.NotBeforeUnixMS), current.Deadline())
+			if publishErr == nil && written && markedGeneration != current.Generation {
 				markedGeneration = current.Generation
 				io.WriteString(out, "BI2X_STANDING_WRITER_MARK_ACCEPTED\n")
 			}
